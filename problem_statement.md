@@ -168,26 +168,28 @@ the recommended style, making it a correctness regression.
 
 ---
 
-## API / Interface Expectations
+## Interface
 
-The following endpoint patterns must all function correctly and return equivalent results for
-identical valid inputs:
+### Endpoint Handler Signatures
 
-```python
-# Pattern 1 — default assignment (must remain working)
-@app.post("/v1")
-async def endpoint_v1(pet: Pet = Body()) -> Pet:
-    ...
-
-# Pattern 2 — Annotated style (must be fixed to work)
-@app.post("/v2")
-async def endpoint_v2(pet: Annotated[Pet, Body()]) -> Pet:
-    ...
-```
-
-Where `Pet` is defined as:
+Both of the following handler signatures must be accepted by FastAPI and behave identically
+for the same input payload. The parameter type `Pet` is the discriminated union type defined
+below.
 
 ```python
+from typing import Annotated, Union
+from fastapi import Body, FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, Discriminator, Tag
+
+class Cat(BaseModel):
+    pet_type: str = "cat"
+    meows: int
+
+class Dog(BaseModel):
+    pet_type: str = "dog"
+    barks: float
+
 def get_pet_type(v):
     if isinstance(v, dict):
         return v.get("pet_type", "")
@@ -197,21 +199,45 @@ Pet = Annotated[
     Union[Annotated[Cat, Tag("cat")], Annotated[Dog, Tag("dog")]],
     Discriminator(get_pet_type),
 ]
+
+app = FastAPI()
+
+# Handler 1 — default assignment style (must remain working)
+@app.post("/pet/assignment")
+async def create_pet_assignment(pet: Pet = Body()) -> dict:
+    return pet
+
+# Handler 2 — Annotated style (must be fixed to work)
+@app.post("/pet/annotated")
+async def create_pet_annotated(pet: Annotated[Pet, Body()]) -> dict:
+    return pet
 ```
 
-For a `POST` request with body `{"pet_type": "cat", "meows": 5}`:
+- `pet` in both handlers must be the resolved Pydantic model instance (`Cat` or `Dog`),
+  not a raw `dict`.
+- The return value is serialized automatically by FastAPI's JSON response layer.
+- Both `async def` and `def` handler forms must work identically.
 
-- Both patterns must return `{"pet_type": "cat", "meows": 5}` with HTTP `200`
-- No validation errors should be raised
-- The resolved type must be the correct variant (`Cat` in this example)
+### TestClient Request/Response Contract
 
-For a `POST` request with body `{"pet_type": "dog", "barks": 3.5}`:
+Tests will use `fastapi.testclient.TestClient` against the app above. The following contracts
+must hold:
 
-- Both patterns must return `{"pet_type": "dog", "barks": 3.5}` with HTTP `200`
-- The resolved type must be the correct variant (`Dog` in this example)
+| Endpoint | Request body | Expected status | Expected response body |
+|---|---|---|---|
+| `POST /pet/assignment` | `{"pet_type": "cat", "meows": 5}` | `200` | `{"pet_type": "cat", "meows": 5}` |
+| `POST /pet/annotated` | `{"pet_type": "cat", "meows": 5}` | `200` | `{"pet_type": "cat", "meows": 5}` |
+| `POST /pet/assignment` | `{"pet_type": "dog", "barks": 3.5}` | `200` | `{"pet_type": "dog", "barks": 3.5}` |
+| `POST /pet/annotated` | `{"pet_type": "dog", "barks": 3.5}` | `200` | `{"pet_type": "dog", "barks": 3.5}` |
+| `POST /pet/annotated` | `{"pet_type": "fish"}` | `422` | validation error detail |
 
-For a `GET` request to `/openapi.json`:
+### OpenAPI Schema Contract
 
-- The schema for both endpoints must correctly reflect the discriminated union structure
-- The `/pet/assignment` and `/pet/annotated` endpoint schemas must both include the union
-  of `Cat` and `Dog` component schemas
+A `GET /openapi.json` request must return a schema where:
+
+- Both `/pet/assignment` and `/pet/annotated` have a `requestBody` entry.
+- Each `requestBody` schema references the `Cat` and `Dog` component schemas (via `$ref`).
+- The `components/schemas` section includes fully defined `Cat` and `Dog` schemas with their
+  respective required fields (`meows: integer` and `barks: number`).
+- Schema generation must not raise errors or produce an empty/malformed schema for either
+  endpoint.
